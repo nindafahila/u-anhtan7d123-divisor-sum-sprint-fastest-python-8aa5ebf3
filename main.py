@@ -30,7 +30,7 @@ powers and squares, smooth numbers, strong pseudoprimes):
 """
 
 from math import gcd, isqrt, prod
-from os import listdir, makedirs
+from os import chmod, listdir, makedirs
 
 PRIMES = (
     2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71,
@@ -182,8 +182,10 @@ def main():
     text = "\n".join(out) + ("\n" if out else "")
     if name is not None:
         makedirs("/output", exist_ok=True)
-        with open("/output/" + name[:-3] + ".out", "w") as fh:
+        out_path = "/output/" + name[:-3] + ".out"
+        with open(out_path, "w") as fh:
             fh.write(text)
+        chmod(out_path, 0o644)  # the grader reads outputs as another user
     else:
         with open(1, "w", closefd=False) as fh:
             fh.write(text)
