@@ -1,93 +1,79 @@
-"""Sum of divisors sigma(X) for up to 128 integers X <= 2**62 - 1.
+# Divisor Sum Sprint entry: exact sigma(x) for x < 2^62, as fast as
+# pure Python allows.  Strategy per number:
+#   1. strip prime factors <= 100 with one gcd against their primorial,
+#   2. decide primality of the cofactor with size-tiered deterministic
+#      Miller-Rabin base sets (exact far past 2^62),
+#   3. split stubborn composites with Brent's Pollard rho, batching
+#      128 steps between gcds, retrying with a fresh polynomial
+#      constant whenever a cycle closes without exposing a factor,
+#   4. perfect squares are factored through their root at double
+#      multiplicity, so prime squares never reach the rho walk.
+import os
+from math import gcd, isqrt
 
-Reads /input/<id>.in (first line N, then N lines each holding one X) and
-writes one sigma(X) per line to /output/<id>.out, as the program/v1
-harness requires.  Falls back to stdin/stdout when /input is absent so the
-program can also be run by hand.
+# Primes up to 100 and their product, used for the opening gcd strip.
+_SMALL = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47,
+          53, 59, 61, 67, 71, 73, 79, 83, 89, 97)
+_PRIMORIAL = 1
+for _p in _SMALL:
+    _PRIMORIAL *= _p
 
-Method, tuned for the hidden mix (primes, balanced semiprimes, prime
-powers and squares, smooth numbers, strong pseudoprimes):
-
-* Small factors (primes <= 1000) are stripped with one gcd against the
-  primorial instead of 168 trial divisions; the trial loop only runs
-  when that gcd actually found a factor.  A leftover below 1000**2 with
-  no factor <= 1000 is necessarily prime.
-* A perfect square is factored through its root once, with the exponent
-  multiplicity doubled, so squares of large primes never reach Pollard.
-* Primality is deterministic Miller-Rabin: bases (2, 7, 61) below
-  4,759,123,141, the first five prime bases below 2,152,302,898,747,
-  the first six below 3,474,749,660,383, and the seven bases
-  (2, 325, 9375, 28178, 450775, 9780504, 1795265022) that decide every
-  integer below 2**64 above that.
-* Composite leftovers are split with Pollard's rho in Brent's form,
-  batching 128 difference products between gcds.  The polynomial
-  constant and start are derived deterministically from n (so the
-  planted x**2 + 1-from-2 failures do not bite, and both graded runs
-  write identical bytes); on a cycle that closes without a factor the
-  constant is bumped and the search restarts.
-* sigma is the product over prime powers of (p**(e+1) - 1) // (p - 1),
-  in exact Python integers.  Repeated inputs are answered from a cache.
-"""
-
-from math import gcd, isqrt, prod
-from os import chmod, listdir, makedirs
-
-PRIMES = (
-    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71,
-    73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151,
-    157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223, 227, 229, 233,
-    239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293, 307, 311, 313, 317,
-    331, 337, 347, 349, 353, 359, 367, 373, 379, 383, 389, 397, 401, 409, 419,
-    421, 431, 433, 439, 443, 449, 457, 461, 463, 467, 479, 487, 491, 499, 503,
-    509, 521, 523, 541, 547, 557, 563, 569, 571, 577, 587, 593, 599, 601, 607,
-    613, 617, 619, 631, 641, 643, 647, 653, 659, 661, 673, 677, 683, 691, 701,
-    709, 719, 727, 733, 739, 743, 751, 757, 761, 769, 773, 787, 797, 809, 811,
-    821, 823, 827, 829, 839, 853, 857, 859, 863, 877, 881, 883, 887, 907, 911,
-    919, 929, 937, 941, 947, 953, 967, 971, 977, 983, 991, 997,
+# Deterministic Miller-Rabin tiers: (exclusive bound, bases).
+# The last set decides every integer below 2^64.
+_TIERS = (
+    (4759123141, (2, 7, 61)),
+    (2152302898747, (2, 3, 5, 7, 11)),
+    (3474749660383, (2, 3, 5, 7, 11, 13)),
+    (341550071728321, (2, 3, 5, 7, 11, 13, 17)),
 )
-PRIMORIAL = prod(PRIMES)
+_BIG_BASES = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
 
 
 def is_prime(n):
-    """Deterministic Miller-Rabin for n < 2**64 (see module docstring)."""
+    """Exact primality for the whole input range (and beyond)."""
     if n < 2:
         return False
-    if n < 4759123141:
-        bases = (2, 7, 61)
-    elif n < 2152302898747:
-        bases = (2, 3, 5, 7, 11)
-    elif n < 3474749660383:
-        bases = (2, 3, 5, 7, 11, 13)
-    else:
-        bases = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
+    for p in _SMALL:
+        if n % p == 0:
+            return n == p
     d = n - 1
-    s = (d & -d).bit_length() - 1  # exponent of 2 in n - 1
+    s = (d & -d).bit_length() - 1
     d >>= s
+    nm1 = n - 1
+    bases = _BIG_BASES
+    for bound, tier in _TIERS:
+        if n < bound:
+            bases = tier
+            break
     for a in bases:
         a %= n
-        if a == 0:
+        if a < 2:
             continue
         x = pow(a, d, n)
-        if x == 1 or x == n - 1:
+        if x == 1 or x == nm1:
             continue
         for _ in range(s - 1):
             x = x * x % n
-            if x == n - 1:
+            if x == nm1:
                 break
         else:
             return False
     return True
 
 
-def pollard_brent(n):
-    """Return a nontrivial factor of composite n (Brent's rho, batch 128)."""
-    c = 1 + ((n >> 20) % 1009)
-    y = 2 + ((n >> 8) % 89)
+def rho_split(n):
+    """One nontrivial factor of composite n via Brent's rho walk."""
+    if n % 2 == 0:
+        return 2
+    # Deterministic start/constant derived from n; on a sterile cycle
+    # bump the constant and walk again (covers x^2+1 trap numbers).
+    c = 1 + (n >> 24) % 977
     while True:
-        g = 1
+        y = 2 + (n >> 12) % 251
         r = 1
         q = 1
-        x = ys = y
+        g = 1
+        x = ys = 0
         while g == 1:
             x = y
             for _ in range(r):
@@ -95,101 +81,90 @@ def pollard_brent(n):
             k = 0
             while k < r and g == 1:
                 ys = y
-                lim = 128 if r - k > 128 else r - k
-                for _ in range(lim):
+                step = r - k
+                if step > 128:
+                    step = 128
+                for _ in range(step):
                     y = (y * y + c) % n
                     q = q * (x - y) % n
                 g = gcd(q, n)
-                k += 128
+                k += step
             r <<= 1
         if g == n:
-            # The batch product collapsed mod n; replay it step by step.
+            # The batch collapsed; replay it one step at a time.
             g = 1
             while g == 1:
                 ys = (ys * ys + c) % n
                 g = gcd(x - ys, n)
         if g != n:
             return g
-        # Cycle closed without a factor: try the next polynomial.
         c += 1
-        y = 2 + c % 89
 
 
-def sigma(n):
-    """Sum of all positive divisors of n (n >= 1)."""
-    if n == 1:
-        return 1
-    factors = {}
-    m = n
-    if gcd(m, PRIMORIAL) > 1:
-        for p in PRIMES:
-            if p * p > m:
-                break
-            if m % p == 0:
-                e = 0
-                while m % p == 0:
-                    m //= p
-                    e += 1
-                factors[p] = e
-                if m == 1:
-                    break
-    # m now has no prime factor <= 1000; every stack entry inherits that,
-    # so an entry below 1000**2 is prime.  Multiplicity tracks squares.
-    stack = [(m, 1)] if m > 1 else []
+def collect(m, mult, bag):
+    """Add prime factors of m (each counted mult times) into bag."""
+    stack = [(m, mult)]
     while stack:
         m, mult = stack.pop()
-        if m < 1000000:
-            factors[m] = factors.get(m, 0) + mult
+        if m == 1:
             continue
         root = isqrt(m)
         if root * root == m:
             stack.append((root, mult * 2))
             continue
         if is_prime(m):
-            factors[m] = factors.get(m, 0) + mult
+            bag[m] = bag.get(m, 0) + mult
             continue
-        d = pollard_brent(m)
+        d = rho_split(m)
         stack.append((d, mult))
         stack.append((m // d, mult))
+
+
+def sigma(x):
+    """Sum of all positive divisors of x, exact integer."""
+    bag = {}
+    rest = x
+    shared = gcd(rest, _PRIMORIAL)
+    if shared > 1:
+        for p in _SMALL:
+            if rest % p == 0:
+                e = 0
+                while rest % p == 0:
+                    rest //= p
+                    e += 1
+                bag[p] = e
+                if rest == 1:
+                    break
+    if rest > 1:
+        collect(rest, 1, bag)
     total = 1
-    for p, e in factors.items():
-        total *= p + 1 if e == 1 else (pow(p, e + 1) - 1) // (p - 1)
+    for p, e in bag.items():
+        total *= (pow(p, e + 1) - 1) // (p - 1)
     return total
 
 
 def main():
-    try:
-        names = [name for name in listdir("/input") if name.endswith(".in")]
-    except OSError:
-        names = []
-    if names:
-        name = names[0]
-        with open("/input/" + name, "rb") as fh:
-            data = fh.read()
-    else:
-        name = None
-        with open(0, "rb", closefd=False) as fh:
-            data = fh.read()
-    values = list(map(int, data.split()))
-    count = values[0] if values else 0
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    names = [f for f in os.listdir(in_dir) if f.endswith(".in")]
+    name = names[0]
+    with open(os.path.join(in_dir, name), "rb") as fh:
+        nums = list(map(int, fh.read().split()))
+    count = nums[0]
     cache = {}
-    out = []
-    for x in values[1:1 + count]:
-        ans = cache.get(x)
-        if ans is None:
-            ans = cache[x] = sigma(x)
-        out.append(str(ans))
-    text = "\n".join(out) + ("\n" if out else "")
-    if name is not None:
-        makedirs("/output", exist_ok=True)
-        out_path = "/output/" + name[:-3] + ".out"
-        with open(out_path, "w") as fh:
-            fh.write(text)
-        chmod(out_path, 0o644)  # the grader reads outputs as another user
-    else:
-        with open(1, "w", closefd=False) as fh:
-            fh.write(text)
+    lines = []
+    append = lines.append
+    for x in nums[1:1 + count]:
+        hit = cache.get(x)
+        if hit is None:
+            hit = str(sigma(x))
+            cache[x] = hit
+        append(hit)
+    out_path = os.path.join(out_dir, name[:-3] + ".out")
+    with open(out_path, "wb") as fh:
+        fh.write(("\n".join(lines) + "\n").encode())
+    # The grader reads the output as a different user; make it public.
+    os.chmod(out_path, 0o644)
 
 
-if __name__ == "__main__":
-    main()
+main()
